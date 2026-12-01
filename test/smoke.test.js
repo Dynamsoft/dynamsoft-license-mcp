@@ -1,10 +1,18 @@
 // Stdio smoke test: drives the MCP server the way a client does.
 // Exercises tools/list and the tools that do not require a portal session.
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const entry = join(import.meta.dirname, "..", "src", "index.js");
-const child = spawn(process.execPath, [entry], { stdio: ["pipe", "pipe", "pipe"] });
+const fixtureDir = mkdtempSync(join(tmpdir(), "dynamsoft-license-smoke-"));
+const offlinePortal = new URL("./fixtures/offline-portal.js", import.meta.url).href;
+const child = spawn(process.execPath, ["--import", offlinePortal, entry], {
+  env: { ...process.env, DYNAMSOFT_LICENSE_HOME: fixtureDir },
+  stdio: ["pipe", "pipe", "pipe"]
+});
 
 let buffer = "";
 const pending = new Map();
@@ -58,7 +66,7 @@ try {
 
   const list = await request("tools/list", {});
   const names = (list.result?.tools ?? []).map((tool) => tool.name).sort();
-  check("tools/list returns 4 tools", names.length === 4, names.join(", "));
+  check("tools/list returns 5 tools", names.length === 5 && names.includes("prepare_trial_license"), names.join(", "));
   const payloadSize = JSON.stringify(list.result).length;
   check("tools/list payload is small", payloadSize < 6000, `${payloadSize} chars (~${Math.round(payloadSize / 4)} tokens)`);
 
@@ -90,11 +98,53 @@ try {
   const describedText = described.result?.content?.[0]?.text ?? "";
   check("describe_license masks the key", describedText.includes("…") && !describedText.includes(synthetic));
   check("describe_license decodes DLS2", describedText.includes("\"keyFormat\": \"dls2\""), "");
+
+  const target = { product: "dbr", package: "web" };
+  const cacheFile = join(fixtureDir, "licenses.json");
+  const entryFixture = {
+    licenseKey: synthetic,
+    expirationDate: new Date(Date.now() + 30 * 86400000).toISOString(),
+    obtainedAt: "private-fixture@example.invalid"
+  };
+  writeFileSync(cacheFile, JSON.stringify({ "dbr:web": entryFixture }));
+  const prepared = await request("tools/call", { name: "prepare_trial_license", arguments: target });
+  check("prepare returns only status and target", !prepared.result?.isError &&
+    isDeepStrictEqual(JSON.parse(prepared.result.content[0].text), { status: "ok", ...target }) &&
+    !JSON.stringify(prepared).includes(synthetic));
+
+  const raw = await request("tools/call", { name: "get_trial_license", arguments: target });
+  check("programmatic tool retains the full cached key", JSON.parse(raw.result.content[0].text).licenseKey === synthetic);
+
+  const invalid = await request("tools/call", { name: "prepare_trial_license", arguments: { product: "private-fixture@example.invalid" } });
+  check("prepare rejects invalid input without echoing it", invalid.result?.isError === true &&
+    isDeepStrictEqual(JSON.parse(invalid.result.content[0].text), { status: "error" }));
+
+  writeFileSync(cacheFile, "{}");
+  for (const [status, portalReply] of [
+    ["email_sent", { code: 0, data: { isSendEmail: true } }],
+    ["unavailable", { code: 0, data: {} }],
+    ["login_required", { code: -1, msg: "private session diagnostic" }],
+    ["error", { code: 500, msg: "private account details: " + synthetic }]
+  ]) {
+    writeFileSync(join(fixtureDir, "session.json"), JSON.stringify({ cookies: [], token: "fixture", user: "fixture" }));
+    writeFileSync(join(fixtureDir, "portal.json"), JSON.stringify({
+      Info: { code: 0, data: { email: "private-fixture@example.invalid" } },
+      GetCompanyRecordList: { code: 0, data: [] },
+      RequestFromWeb: portalReply
+    }));
+    const reply = await request("tools/call", { name: "prepare_trial_license", arguments: target });
+    const result = reply.result;
+    const expected = status === "error" ? { status } : { status, ...target };
+    check("prepare redacts portal details on " + status, Boolean(result?.isError) === (status === "error") &&
+      isDeepStrictEqual(result?.content, [{ type: "text", text: JSON.stringify(expected, null, 2) }]) &&
+      !JSON.stringify(result).includes(synthetic));
+  }
 } catch (error) {
   check("unexpected failure", false, error.message);
 } finally {
   child.stdin.end();
   child.kill();
+  rmSync(fixtureDir, { recursive: true, force: true });
   if (stderr.length) console.log("\n--- server stderr ---\n" + stderr.join("").trim());
   const failed = results.filter((result) => !result.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed`);

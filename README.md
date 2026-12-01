@@ -1,25 +1,9 @@
 # dynamsoft-license-mcp
 
-An MCP server that gets a working **Dynamsoft trial license key** for your agent, and tells it
-how to wire that key into the app it is generating.
-
-It signs in to the Dynamsoft customer portal with the user's own Google account, asks the
-portal for a trial key, and caches the result locally. The key never appears in chat (only a
-masked form does) and never has to be pasted anywhere by hand.
-
-## Why this exists
-
-Coding agents write Dynamsoft integration code all day and then hit the same wall: the code
-needs a license key before it will run. Today that means leaving the editor, filling in a web
-form, waiting for an email, and pasting a key back into a conversation or a source file.
-
-This server closes that loop:
-
-- **One call** returns a key for the product and edition the code actually targets.
-- **The key stays out of the transcript** — tools return a masked preview alongside the value,
-  and the bundled guidance puts the real key in an environment variable.
-- **It never burns quota needlessly** — a cached key or an existing key on the account is
-  reused before a new trial request is spent.
+This MCP server prepares Dynamsoft trial licenses and provides SDK initialization examples.
+In a conversation, `prepare_trial_license` reports the status, product and edition. The
+server stores a successfully acquired key in its local cache. A program that needs the
+full value can call `get_trial_license` directly outside a model conversation.
 
 ## Requirements
 
@@ -48,38 +32,37 @@ Add it to any stdio MCP client (Claude Code, Cursor, Codex, Copilot CLI…):
 
 | Tool | Input | Output |
 | --- | --- | --- |
-| `get_trial_license` | `product`, `package`, `wait_ms`, `force_refresh` | The key plus its expiry, masked form, source (`cache` / `portal-list` / `portal-request`), and a reminder to keep it in private config. |
+| `prepare_trial_license` | `product`, `package`, `wait_ms` | Preparation status and requested product and edition. Errors return only `{"status":"error"}`. |
+| `get_trial_license` | `product`, `package`, `wait_ms`, `force_refresh` | Programmatic clients receive the full key, expiry, masked form and source. |
 | `get_license_guide` | `product`, `platform`, `framework` | The exact initialization call for that platform, the environment variable to use, and the suggested edition. Code only, no key. |
 | `describe_license` | `license_key` (optional) | Masked preview, key format, organization id, license server, expiry. Never the full key. |
 | `get_trial_page_url` | `product`, `package` | The official trial page, for users who would rather apply by hand. |
 
-The whole tool surface is about 3 KB (~760 tokens) of context, so it is cheap to keep loaded.
-
 ## First run
 
-1. Call `get_trial_license`. With no saved session the server launches your Chrome on the
-   portal's Google sign-in page and waits.
-2. Sign in. The window closes as soon as the portal has set its session cookies.
-3. The call returns the key.
+To generate initialization code, use `get_license_guide` and have the application read its
+normal configuration. For manual setup, `get_trial_page_url` supplies the official portal link.
 
-If you take longer than the wait window (`wait_ms`, 45 s by default), the call returns
-`status: "login_required"` with the URL and leaves the browser open. Call it again once you
-are signed in — the session is already captured, so there is no second sign-in.
+When you ask a chat assistant to prepare a trial, it can call `prepare_trial_license`. The
+server checks its cache, then your portal account, and can issue a new trial if needed. If
+sign-in is required, complete it in the browser opened by the server.
 
 ```json
 {
   "status": "ok",
   "product": "dcv",
-  "package": "cross-platform",
-  "licenseKey": "DLS2…",
-  "licenseKeyMasked": "DLS2abCd…Wx9z (292 chars)",
-  "expirationDate": "2026-12-10T15:59:59.999Z",
-  "source": "portal-request",
-  "summary": { "daysRemaining": 30, "keyFormat": "dls2", "organizationId": "…" }
+  "package": "cross-platform"
 }
 ```
 
-Every later call for the same product and edition is served from the local cache.
+`ok` means the key is cached. A runtime integration can call `get_trial_license` directly
+using the same local server cache and pass the returned value to the SDK in its own process.
+Keep the raw tool response out of model messages and logs. If you manage application
+configuration yourself, you can obtain the value in the customer portal.
+
+For `login_required`, finish signing in and retry preparation. For `email_sent`, check your
+portal account's inbox. `unavailable` means the portal supplied no key. A tool error
+returns the fixed `error` status.
 
 ## Quota behaviour
 
@@ -170,9 +153,10 @@ Delete that directory to sign out completely.
 
 ## Privacy and security
 
-- The key is never written to logs and never included in an error message.
-- Tool responses carry both the key and a masked form; the bundled skill guidance tells the
-  agent to show only the masked form.
+- `prepare_trial_license` returns an allowlisted status and the requested product and edition.
+  Portal messages, account details, license values and exception text stay out of its response.
+- `get_trial_license` returns a full key and `describe_license` returns license metadata.
+  A model client that invokes either tool receives its response in context.
 - Files are created with owner-only permissions (`0600`).
 - No credentials are collected in chat: the sign-in happens in a real browser window that the
   server does not read beyond the cookies it needs.

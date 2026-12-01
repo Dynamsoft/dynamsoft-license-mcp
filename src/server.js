@@ -16,6 +16,18 @@ function errorResult(error) {
   return { isError: true, content: [{ type: "text", text: message }] };
 }
 
+const trialInputs = {
+  product: z.enum(PRODUCT_NAMES).optional().describe("Product. Default dcv."),
+  package: z.enum(PACKAGE_NAMES).optional().describe("Edition. Default cross-platform; pick web/mobile/desktop to match the app."),
+  wait_ms: z.number().int().min(0).max(240000).optional().describe("Sign-in wait in milliseconds. Default 45000.")
+};
+
+const preparationStatuses = new Set(["ok", "login_required", "email_sent", "unavailable"]);
+
+function preparationError() {
+  return { ...textResult({ status: "error" }), isError: true };
+}
+
 export function createServer({ version }) {
   const server = new McpServer(
     {
@@ -25,10 +37,34 @@ export function createServer({ version }) {
     },
     {
       instructions: [
-        "Use get_trial_license when the user needs a Dynamsoft license key to run generated code.",
-        "If it returns status=login_required, ask the user to finish the Google sign-in in the browser window that just opened, then call it again (the session is reused).",
-        "Never print a full license key in chat: show licenseKeyMasked instead, and write the key into configuration or an environment variable."
+        "For setup code, use get_license_guide. For a manual application link, use get_trial_page_url.",
+        "When the user asks to prepare a trial, use prepare_trial_license. It can open the sign-in window and issue a trial. It returns only status and target. On login_required, let the user finish signing in before retrying.",
+        "get_trial_license returns the full key to its caller. Reserve it for application processes outside model conversations."
       ].join("\n")
+    }
+  );
+
+  server.registerTool(
+    "prepare_trial_license",
+    {
+      title: "Prepare a Dynamsoft trial license",
+      description: "Prepare a trial in the local server cache when requested. May open the browser for sign-in and consume a trial if no valid key is available. Returns status, product and edition only.",
+      // Convert invalid fields to a sentinel so SDK validation errors cannot echo input in chat.
+      inputSchema: {
+        product: trialInputs.product.catch(null),
+        package: trialInputs.package.catch(null),
+        wait_ms: trialInputs.wait_ms.catch(null)
+      }
+    },
+    async ({ product = "dcv", package: packageName = "cross-platform", wait_ms = 45000 }) => {
+      if (product === null || packageName === null || wait_ms === null) return preparationError();
+      try {
+        const { status } = await acquireLicense({ product, package: packageName, waitMs: wait_ms });
+        if (!preparationStatuses.has(status)) return preparationError();
+        return textResult({ status, product, package: packageName });
+      } catch {
+        return preparationError();
+      }
     }
   );
 
@@ -37,14 +73,12 @@ export function createServer({ version }) {
     {
       title: "Get Dynamsoft trial license key",
       description: [
-        "Get a Dynamsoft trial license key for a product and edition.",
+        "For programmatic clients only. Returns the full license key in the MCP response.",
         "Reuses a cached key, then any key already on the account, and only then spends a new trial request.",
         "With no saved portal session it opens the Dynamsoft Google sign-in in the browser and returns status=login_required until the user finishes; call it again afterwards."
       ].join(" "),
       inputSchema: {
-        product: z.enum(PRODUCT_NAMES).optional().describe("Product. Default dcv."),
-        package: z.enum(PACKAGE_NAMES).optional().describe("Edition. Default cross-platform; pick web/mobile/desktop to match the app."),
-        wait_ms: z.number().int().min(0).max(240000).optional().describe("How long to wait for the sign-in before returning login_required. Default 45000."),
+        ...trialInputs,
         force_refresh: z.boolean().optional().describe("Ignore caches and ask the portal again. Consumes a trial request.")
       }
     },
@@ -113,7 +147,7 @@ export function createServer({ version }) {
           entries.sort((a, b) => new Date(b.obtainedAt ?? 0).getTime() - new Date(a.obtainedAt ?? 0).getTime());
           const latest = entries[0];
           if (!latest) {
-            return textResult("No key has been acquired yet. Call get_trial_license first, or pass license_key.");
+            return textResult("No license has been cached yet.");
           }
           entry = latest;
         }
